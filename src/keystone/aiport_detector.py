@@ -7,7 +7,7 @@ import hashlib
 import logging
 import math
 import urllib.request
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from io import BytesIO
@@ -79,6 +79,8 @@ def _download_verified(url: str, dest: Path, expected_sha256: str) -> None:
 
 _REF_ANALYZE_WIDTH = 960.0
 _MIN_BOX_PX_AT_REF_WIDTH = 12.0
+# After several missed 2-FPS samples velocity no longer predicts a walker's position reliably.
+_PERSON_PREDICTION_MS = 1_500
 
 # COCO-80 class index -> (Protect objectType, optional vehicleType attribute)
 _COCO_TO_PROTECT: dict[int, tuple[str, str | None]] = {
@@ -122,13 +124,17 @@ def _iou_norm(a: tuple[float, float, float, float], b: tuple[float, float, float
     return inter / denom if denom > 0.0 else 0.0
 
 
+def _center_delta(
+    a: tuple[float, float, float, float], b: tuple[float, float, float, float]
+) -> tuple[float, float]:
+    return (b[0] + b[2] - a[0] - a[2]) * 0.5, (b[1] + b[3] - a[1] - a[3]) * 0.5
+
+
 def _box_center_shift(
     a: tuple[float, float, float, float], b: tuple[float, float, float, float]
 ) -> float:
     """Euclidean distance between box centers in normalized 0..1 coordinates."""
-    dx = ((a[0] + a[2]) - (b[0] + b[2])) * 0.5
-    dy = ((a[1] + a[3]) - (b[1] + b[3])) * 0.5
-    return math.hypot(dx, dy)
+    return math.hypot(*_center_delta(a, b))
 
 
 def _nms(boxes: np.ndarray, scores: np.ndarray, iou_thresh: float = 0.45) -> list[int]:
@@ -807,6 +813,7 @@ class _Track:
     stationary: bool = False
     wake_hits: int = 0
     missed_frames: int = 0
+    person_velocity: tuple[float, float] = (0.0, 0.0)  # normalized center displacement per ms
     # Line crossing state (0..1000 coords): committed side (+1/-1) and the anchor where it was committed
     line_side: dict[int, int] = field(default_factory=dict)
     line_side_pt: dict[int, tuple[float, float]] = field(default_factory=dict)
@@ -865,16 +872,46 @@ class _Track:
         self.face_seen_ms = 0
         self.face_box_1000 = (0, 0, 0, 0)
 
-    def reset_geometry(self) -> None:
+    def person_match_score(self, box: tuple[float, float, float, float], elapsed_ms: int) -> float:
+        """Rank plausible matches at walking speed, including motion between low-FPS samples."""
+        prev = self.box_norm
+        overlap = _iou_norm(prev, box)
+        if self.stationary or not 0 < elapsed_ms <= _PERSON_PREDICTION_MS:
+            if self.stationary:
+                overlap = max(overlap, _iou_norm(self.anchor_box_norm, box))
+            return overlap if overlap > 0.25 else 0.0
+
+        dx, dy = (v * elapsed_ms for v in self.person_velocity)
+        predicted = (prev[0] + dx, prev[1] + dy, prev[2] + dx, prev[3] + dy)
+        predicted_iou = _iou_norm(predicted, box)
+        if max(overlap, predicted_iou) > 0.25:
+            # Prefer the predicted location when people walk past each other's previous boxes.
+            return max(predicted_iou, 0.8 * overlap)
+
+        # Half a second of walking can move a narrow person box by its full width.
+        # Accept a near miss only when the two boxes also have compatible dimensions.
+        width, height = prev[2] - prev[0], prev[3] - prev[1]
+        w, h = box[2] - box[0], box[3] - box[1]
+        if not (0 < 0.45 * width <= w <= 2.2 * width and 0 < 0.45 * height <= h <= 2.2 * height):
+            return 0.0
+        ox, oy = _center_delta(prev, box)
+        distance = min(
+            math.hypot(ox / width, oy / height),
+            math.hypot((ox - dx) / width, (oy - dy) / height),
+        )
+        return 0.20 / (1.0 + distance) if distance <= 1.0 else 0.0
+
+    def reset_geometry(self, *, keep_event_history: bool = False) -> None:
         self.line_side.clear()
         self.line_side_pt.clear()
         self.line_last_cross_ms.clear()
         self.pending_crossings.clear()
         self.lines_active.clear()
-        self.lines_crossed.clear()
+        if not keep_event_history:
+            self.lines_crossed.clear()
+            self.loiter_hit.clear()
         self.loiter_entered.clear()
         self.loitering.clear()
-        self.loiter_hit.clear()
         self.idle_since_ms = 0
 
 
@@ -904,6 +941,8 @@ class SmartDetectTracker:
     line_hysteresis: float = 6.0  # 0..1000 units an anchor must clear the line by to commit a side
     line_cooldown_ms: int = 1_500  # per-track per-line minimum gap between counted crossings
     face_good_quality: int = 90  # stop re-scanning a person once its face reaches this qualityScore
+
+    person_reentry_ms: int = field(default=0, kw_only=True)
 
     _next_id: int = 1000
     _tracks: dict[int, _Track] = field(default_factory=dict)
@@ -1193,6 +1232,10 @@ class SmartDetectTracker:
         loitering person stays reported while a frozen object (parked car) gets one alert then goes quiet.
         """
         if not tr.loiter_entered:
+            # A pedestrian who has already walked may pause briefly in view. Give
+            # them a second stillness interval before applying parked-object suppression.
+            if tr.object_type == "person" and tr.last_moved_ms > tr.first_seen_ms:
+                return wall_ms - tr.last_moved_ms >= 2 * self.stationary_timeout_ms
             return True
         if any(zid not in tr.loitering for zid in tr.loiter_entered):
             return False
@@ -1319,6 +1362,87 @@ class SmartDetectTracker:
         # Line/loiter-only tracks sit outside every smart zone; never attribute them to zone 1.
         return [1] if self.zones is None else []
 
+    def _sole_event_person(self) -> _Track | None:
+        if self.person_reentry_ms and self._event_open and len(self._event_tracks) == 1:
+            tr = next(iter(self._event_tracks.values()))
+            if tr.object_type == "person" and tr.zones:
+                return tr
+        return None
+
+    @staticmethod
+    def _edge_intervals(box: tuple[float, float, float, float]) -> dict[str, tuple[float, float]]:
+        # The last sampled box can be up to one box width short of the boundary.
+        x1, y1, x2, y2 = box
+        mx = min(0.12, x2 - x1)
+        my = min(0.12, y2 - y1)
+        edges = {}
+        if x1 <= mx:
+            edges["left"] = (y1, y2)
+        if 1 - x2 <= mx:
+            edges["right"] = (y1, y2)
+        if y1 <= my:
+            edges["top"] = (x1, x2)
+        if 1 - y2 <= my:
+            edges["bottom"] = (x1, x2)
+        return edges
+
+    def _same_exit(self, person: _Track, det: Detection) -> bool:
+        old = self._edge_intervals(person.box_norm)
+        new = self._edge_intervals(det.box_norm)
+        return any(max(old[e][0], new[e][0]) < min(old[e][1], new[e][1]) for e in old.keys() & new.keys())
+
+    def _match_people(self, filtered: list[tuple[Detection, list[int]]], wall_ms: int) -> dict[int, int]:
+        # Rank all candidates before assigning any. Detector confidence order must not give a
+        # weak proximity match priority over someone else's predicted or overlapping box.
+        candidates = []
+        for i, (det, _) in enumerate(filtered):
+            if det.object_type != "person":
+                continue
+            for tid, tr in self._tracks.items():
+                if tr.object_type != "person":
+                    continue
+                elapsed = wall_ms - tr.last_seen_ms
+                if tr.missed_frames and not tr.stationary and elapsed > self.leave_grace_ms:
+                    continue
+                score = tr.person_match_score(det.box_norm, elapsed)
+                if score > 0:
+                    candidates.append((-score, i, tid))
+        matches: dict[int, int] = {}
+        owners: dict[int, int] = {}
+        choices: dict[int, list[int]] = {}
+        for _, i, tid in sorted(candidates):
+            choices.setdefault(i, []).append(tid)
+            if i not in matches and tid not in owners:
+                matches[i] = tid
+                owners[tid] = i
+
+        # A walker can land closer to their neighbor's last position than their own.
+        # Rescue a stranded detection via the shortest chain of plausible reassignments.
+        for start in choices:
+            if start in matches:
+                continue
+            pending = deque([start])
+            parent: dict[int, int] = {}
+            while pending and start not in matches:
+                i = pending.popleft()
+                for tid in choices[i]:
+                    if tid in parent:
+                        continue
+                    parent[tid] = i
+                    if tid in owners:
+                        pending.append(owners[tid])
+                        continue
+                    while True:
+                        i = parent[tid]
+                        old = matches.get(i)
+                        matches[i] = tid
+                        owners[tid] = i
+                        if old is None:
+                            break
+                        tid = old
+                    break
+        return matches
+
     def update(
         self,
         detections: list[Detection],
@@ -1369,23 +1493,60 @@ class SmartDetectTracker:
             if zids or self._line_or_loiter_eligible(d):
                 filtered.append((d, zids))
         matched_tids: set[int] = set()
+        person = self._sole_event_person()
+        reentry_deadline = 0
+        if person is not None:
+            reentry_deadline = min(
+                person.last_seen_ms + self.person_reentry_ms,
+                self._event_started_ms + self.max_event_ms + self.person_reentry_ms,
+            )
+            elapsed = wall_ms - person.last_seen_ms
+            if not person.stationary and elapsed > self.leave_grace_ms and (
+                person.missed_frames or wall_ms >= reentry_deadline
+            ):
+                # A return or a stream interruption can span the ordinary expiry frame.
+                self._tracks.pop(person.tracker_id, None)
 
-        for det, zids in filtered:
+        person_matches = self._match_people(filtered, wall_ms)
+        if (
+            person is not None and person.tracker_id not in self._tracks and wall_ms < reentry_deadline
+            and not (self._line_open or self._loiter_open)
+        ):
+            people = [i for i, (det, _) in enumerate(filtered) if det.object_type == "person"]
+            if len(people) == 1 and people[0] not in person_matches:
+                index = people[0]
+                det, _ = filtered[index]
+                if self._same_exit(person, det) and (box_motion_fn is None or box_motion_fn(det.box_norm)):
+                    # A path through unseen space cannot count toward line crossings or dwell.
+                    person.reset_geometry(keep_event_history=True)
+                    person.last_moved_ms = wall_ms
+                    self._tracks[person.tracker_id] = person
+                    person_matches[index] = person.tracker_id
+
+        for index, (det, zids) in enumerate(filtered):
             exempt = det.object_type == "package" or det.plate is not None
-            best_tid: int | None = None
-            best_iou = 0.25
-            for tid, tr in self._tracks.items():
-                if tid in matched_tids or tr.object_type != det.object_type:
-                    continue
-                iou = _iou_norm(tr.box_norm, det.box_norm)
-                if tr.stationary:
-                    iou = max(iou, _iou_norm(tr.anchor_box_norm, det.box_norm))
-                if iou > best_iou:
-                    best_iou = iou
-                    best_tid = tid
+            best_tid = person_matches.get(index)
+            if det.object_type != "person":
+                best_iou = 0.25
+                for tid, tr in self._tracks.items():
+                    if tid in matched_tids or tr.object_type != det.object_type:
+                        continue
+                    iou = _iou_norm(tr.box_norm, det.box_norm)
+                    if tr.stationary:
+                        iou = max(iou, _iou_norm(tr.anchor_box_norm, det.box_norm))
+                    if iou > best_iou:
+                        best_iou = iou
+                        best_tid = tid
 
             if best_tid is not None:
                 tr = self._tracks[best_tid]
+                if det.object_type == "person":
+                    dt = wall_ms - tr.last_seen_ms
+                    if 0 < dt <= _PERSON_PREDICTION_MS:
+                        dx, dy = _center_delta(tr.box_norm, det.box_norm)
+                        tr.person_velocity = dx / dt, dy / dt
+                    else:
+                        tr.person_velocity = (0.0, 0.0)
                 tr.box_norm = det.box_norm
                 tr.box_1000 = det.box_1000
                 tr.confidence = det.confidence
@@ -1560,6 +1721,18 @@ class SmartDetectTracker:
         if faces:
             self._attach_faces(faces, matched_tids, wall_ms=wall_ms, stream_ms=stream_ms)
 
+        # Finalize the previous visit before a new entrant can contribute line/loiter triggers.
+        if person is not None and person.tracker_id not in self._tracks:
+            if (
+                wall_ms < reentry_deadline and self._edge_intervals(person.box_norm)
+                and not (self._line_open or self._loiter_open or self._live_tracks())
+            ):
+                # Keep the event open without publishing a moving box in the empty scene.
+                return events
+            events.append(self._build_leave_payload(wall_ms=wall_ms, stream_ms=stream_ms))
+            self._event_open = False
+            self._event_tracks.clear()
+
         self._apply_line_and_loiter_triggers(wall_ms)
         urgent = self._line_loiter_changed()
 
@@ -1570,8 +1743,11 @@ class SmartDetectTracker:
         for tr in confirmed_active:
             self._event_tracks[tr.tracker_id] = tr
 
-        # Force-close very long events so Protect + AI Key caption them promptly
-        if self._event_open and (wall_ms - self._event_started_ms >= self.max_event_ms or not confirmed_active):
+        # Bound the time until Protect and AI Key can consume the completed event.
+        event_limit = self.max_event_ms
+        if self._sole_event_person() is not None:
+            event_limit += self.person_reentry_ms
+        if self._event_open and (wall_ms - self._event_started_ms >= event_limit or not confirmed_active):
             events.append(self._build_leave_payload(wall_ms=wall_ms, stream_ms=stream_ms))
             self._event_open = False
             self._event_tracks.clear()

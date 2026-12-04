@@ -9,6 +9,7 @@ from keystone.aiport_detector import (
     SmartDetectTracker,
     SnapshotRingBuffer,
     crop_detection_jpeg,
+    parse_protect_lines,
 )
 
 
@@ -40,6 +41,131 @@ def test_unavailable_crop_preserves_enter_event():
     det = Detection("person", 0.95, (0, 0, 500, 500), (0, 0, 0.5, 0.5))
     (enter,) = tracker.update([det], b"", wall_ms=1000, stream_ms=0)
     assert enter["descriptors"][0]["attributes"]["color"] is None
+
+
+def _walking_person(x):
+    return Detection("person", 0.92, (x, 250, 130, 500), (x / 1000, 0.25, (x + 130) / 1000, 0.75))
+
+
+@pytest.mark.parametrize("positions", [
+    [(100 + step * 120, 700 - step * 120) for step in range(6)],  # walk past one another
+    [(100 + step * 100, 250 + step * 100) for step in range(4)],  # parallel, one box apart
+])
+def test_two_walkers_keep_distinct_ids_and_snapshots(positions):
+    tracker = SmartDetectTracker(device_id="CAM", snapshots=SnapshotRingBuffer())
+    frame = _frame("blue")
+    for step, (first_x, second_x) in enumerate(positions):
+        first, second = _walking_person(first_x), _walking_person(second_x)
+        people = [second, first] if step % 2 else [first, second]
+        t = 1000 + step * 500
+        (payload,) = tracker.update(people, frame, wall_ms=t, stream_ms=t)
+        boxes = {d["trackerID"]: d["coord"] for d in payload["descriptors"]}
+        if step == 0:
+            first_id, second_id = sorted(boxes, key=boxes.get)
+        assert boxes == {first_id: list(first.box_1000), second_id: list(second.box_1000)}
+
+    (leave,) = tracker.update([], frame, wall_ms=7500, stream_ms=7500)
+    assert {s["trackerID"] for s in leave["smartDetectSnapshots"]} == {first_id, second_id}
+
+
+def test_walking_person_reacquired_after_one_missing_sample():
+    tracker = SmartDetectTracker(device_id="CAM", snapshots=SnapshotRingBuffer())
+    frame = _frame("blue")
+    for t, boxes in [(1000, [100]), (1500, [210]), (2000, []), (2500, [430])]:
+        (payload,) = tracker.update([_walking_person(x) for x in boxes], frame, wall_ms=t, stream_ms=t)
+        assert len(payload["descriptors"]) == 1
+    (leave,) = tracker.update([], frame, wall_ms=7000, stream_ms=7000)
+    assert len(leave["smartDetectSnapshots"]) == 1
+
+
+@pytest.mark.parametrize("arrivals", [[20], [840, 50]])
+def test_different_edge_or_multiple_returns_start_a_fresh_event(arrivals):
+    tracker = SmartDetectTracker("CAM", SnapshotRingBuffer(), person_reentry_ms=8000)
+    frame = _frame("blue")
+    (first,) = tracker.update([_walking_person(850)], frame, wall_ms=1000, stream_ms=1000)
+    assert tracker.update([], frame, wall_ms=5000, stream_ms=5000) == []
+
+    leave, enter = tracker.update(
+        [_walking_person(x) for x in arrivals], frame, wall_ms=6000, stream_ms=6000,
+    )
+    assert [leave["edgeType"], enter["edgeType"]] == ["leave", "enter"]
+    old_id = first["descriptors"][0]["trackerID"]
+    assert [s["trackerID"] for s in leave["smartDetectSnapshots"]] == [old_id]
+    new_ids = {d["trackerID"] for d in enter["descriptors"]}
+    assert len(new_ids) == len(arrivals) and old_id not in new_ids
+    (last_leave,) = tracker.update([], frame, wall_ms=15500, stream_ms=15500)
+    assert {s["trackerID"] for s in last_leave["smartDetectSnapshots"]} == new_ids
+
+
+def test_return_after_deadline_gets_new_person_id():
+    tracker = SmartDetectTracker("CAM", SnapshotRingBuffer(), person_reentry_ms=8000)
+    frame = _frame("blue")
+    people = [_walking_person(850)]
+    (first,) = tracker.update(people, frame, wall_ms=1000, stream_ms=1000)
+    assert tracker.update([], frame, wall_ms=5000, stream_ms=5000) == []
+    (leave,) = tracker.update([], frame, wall_ms=9000, stream_ms=9000)
+    assert leave["edgeType"] == "leave"
+    assert not tracker.active
+    (new,) = tracker.update(people, frame, wall_ms=9500, stream_ms=9500)
+    assert new["edgeType"] == "enter"
+    assert new["descriptors"][0]["trackerID"] != first["descriptors"][0]["trackerID"]
+
+
+def test_person_return_after_unsampled_gap_past_deadline():
+    tracker = SmartDetectTracker("CAM", SnapshotRingBuffer(), person_reentry_ms=8000)
+    frame = _frame("blue")
+    people = [_walking_person(850)]
+    (first,) = tracker.update(people, frame, wall_ms=1000, stream_ms=1000)
+    leave, enter = tracker.update(people, frame, wall_ms=20000, stream_ms=20000)
+    assert [leave["edgeType"], enter["edgeType"]] == ["leave", "enter"]
+    assert enter["descriptors"][0]["trackerID"] != first["descriptors"][0]["trackerID"]
+
+
+def test_parked_vehicle_in_every_frame_does_not_interrupt_person_reentry():
+    tracker = SmartDetectTracker("CAM", SnapshotRingBuffer(), person_reentry_ms=25000)
+    frame = _frame("blue")
+    person = _walking_person(850)
+    parked = Detection("vehicle", 0.95, (100, 300, 200, 100), (0.10, 0.30, 0.30, 0.40), "car")
+    tracker.seed_baseline([parked], wall_ms=1000)
+    events = []
+    for ms in range(1000, 39000, 500):
+        detections = [parked, person] if ms <= 2500 or ms == 11500 else [parked]
+        events.extend(tracker.update(detections, frame, wall_ms=ms, stream_ms=ms))
+    assert [e["edgeType"] for e in events if e["edgeType"] != "moving"] == ["enter", "leave"]
+    (snapshot,) = events[-1]["smartDetectSnapshots"]
+    assert snapshot["smartDetectSnapshotType"] == "person"
+
+
+@pytest.mark.parametrize(("arrival", "expected_edges"), [(850, ["moving"]), (20, ["leave", "enter"])])
+def test_return_on_first_sample_past_leave_grace(arrival, expected_edges):
+    tracker = SmartDetectTracker("CAM", SnapshotRingBuffer(), person_reentry_ms=8000)
+    frame = _frame("blue")
+    (first,) = tracker.update([_walking_person(850)], frame, wall_ms=1000, stream_ms=1000)
+    tracker.update([], frame, wall_ms=4500, stream_ms=4500)
+    events = tracker.update([_walking_person(arrival)], frame, wall_ms=5000, stream_ms=5000)
+    assert [e["edgeType"] for e in events] == expected_edges
+    original_id = first["descriptors"][0]["trackerID"]
+    current_id = events[-1]["descriptors"][0]["trackerID"]
+    assert (current_id == original_id) == (arrival == 850)
+
+
+def test_return_does_not_cross_a_line_while_out_of_view():
+    lines = parse_protect_lines({"1": {"coord": [700, 620, 1000, 620, 800, 500], "objectTypes": ["person"]}})
+    tracker = SmartDetectTracker("CAM", SnapshotRingBuffer(), lines=lines, person_reentry_ms=8000)
+    frame = _frame("blue")
+    before = _walking_person(850)
+    (enter,) = tracker.update([before], frame, wall_ms=1000, stream_ms=1000)
+    assert tracker.update([], frame, wall_ms=5000, stream_ms=5000) == []
+
+    # Return on the same edge, with the ground anchor now on the other side of the line.
+    after = Detection("person", 0.94, (850, 80, 130, 500), (0.85, 0.08, 0.98, 0.58))
+    (moving,) = tracker.update([after], frame, wall_ms=6000, stream_ms=6000)
+    assert moving["edgeType"] == "moving" and moving["linesStatus"] is None
+    assert enter["descriptors"][0]["trackerID"] == moving["descriptors"][0]["trackerID"]
+
+    # A crossing observed subsequently in frame still counts.
+    (crossed,) = tracker.update([before], frame, wall_ms=6500, stream_ms=6500)
+    assert crossed["linesStatus"]["1"]["person"]["crosslineA2BAdd"] == 1
 
 
 def _canvas(rect: tuple[int, int, int, int], size: tuple[int, int] = (1920, 1080)) -> bytes:

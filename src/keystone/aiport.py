@@ -2152,6 +2152,7 @@ class AiPortService:
                 loiter_zones=list(cam.loiter_zones),
                 leave_grace_ms=int(self.config.aiport.leave_grace_seconds * 1000),
                 stationary_timeout_ms=int(self.config.aiport.stationary_timeout_seconds * 1000),
+                person_reentry_ms=int(self.config.aiport.person_reentry_seconds * 1000),
             )
         if cam.analyzer_task is None or cam.analyzer_task.done():
             cam.analyzer_task = asyncio.create_task(
