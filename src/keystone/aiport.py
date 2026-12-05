@@ -280,8 +280,10 @@ def build_analyzer_ffmpeg_args(
     """
     # FFmpeg otherwise starts a thread per core for the decoder, the filter graph and each MJPEG
     # encoder, which costs hundreds of MB per camera on many-core hosts. The decoder still sees
-    # every frame of the main stream, so streams above 1080p keep more threads to stay real time.
-    decode_threads = 2 if stream_width * stream_height <= 1920 * 1080 else 4
+    # every frame of the main stream, so software decode of streams above 1080p (1088 is the coded
+    # H.264 height) keeps more threads to stay real time. Hardware decode gains nothing from them.
+    hw_decode = hwaccel_backend == "videotoolbox" or bool(vaapi_device)
+    decode_threads = 2 if hw_decode or stream_width * stream_height <= 1920 * 1088 else 4
     args = [
         ffmpeg_path,
         "-nostdin",

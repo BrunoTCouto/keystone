@@ -1174,7 +1174,7 @@ def test_analyzer_ffmpeg_caps_decoder_filter_and_encoder_threads(extra):
 
 @pytest.mark.parametrize(
     ("width", "height", "threads"),
-    [(1280, 720, "2"), (1920, 1080, "2"), (2560, 1440, "4"), (3840, 2160, "4")],
+    [(1280, 720, "2"), (1920, 1080, "2"), (1920, 1088, "2"), (2560, 1440, "4"), (3840, 2160, "4")],
 )
 def test_analyzer_ffmpeg_gives_streams_above_1080p_more_decoder_threads(width, height, threads):
     args = build_analyzer_ffmpeg_args(
@@ -1187,6 +1187,23 @@ def test_analyzer_ffmpeg_gives_streams_above_1080p_more_decoder_threads(width, h
     )
     before_input = args[: args.index("-i")]
     assert before_input[before_input.index("-threads") + 1] == threads
+
+
+@pytest.mark.parametrize(
+    "hwaccel", [{"vaapi_device": "/dev/dri/renderD128"}, {"hwaccel_backend": "videotoolbox"}]
+)
+def test_analyzer_ffmpeg_keeps_two_decoder_threads_with_hardware_decode(hwaccel):
+    args = build_analyzer_ffmpeg_args(
+        ffmpeg_path="/usr/bin/ffmpeg",
+        stream_url="rtsp://127.0.0.1/stream",
+        detect_fps=1.0,
+        analyze_max_width=960,
+        stream_width=3840,
+        stream_height=2160,
+        **hwaccel,
+    )
+    before_input = args[: args.index("-i")]
+    assert before_input[before_input.index("-threads") + 1] == "2"
 
 
 class _FakeDetector:
