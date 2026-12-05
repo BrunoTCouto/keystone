@@ -154,6 +154,8 @@ Go to **Docker → Add Container**, choose **Keystone**, and use the same networ
 
 For Intel GPU acceleration on an amd64 host with `/dev/dri`, switch **Repository** to `ghcr.io/seearms/keystone-aio:latest-intel` (or `:edge-intel` before the next versioned release is tagged). Choose **Add another Path, Port, Variable, Label or Device**, select **Device**, and map `/dev/dri` to `/dev/dri`. At startup, the container grants the Keystone user the numeric groups of the mapped render and card devices automatically.
 
+For NVIDIA GPU acceleration on an amd64 host, install the **Nvidia-Driver** plugin, switch **Repository** to `ghcr.io/seearms/keystone-aio:latest-cuda` (or `:edge-cuda` before the next versioned release is tagged), add `--runtime=nvidia` to **Extra Parameters** and set **Acceleration provider** to `cuda`. Unraid passes blank template fields to the container, so leaving the provider blank or on `auto` keeps every model on the CPU. For AI-Port-only containers, use `ghcr.io/seearms/keystone:latest-cuda` the same way.
+
 The template's advanced acceleration fields use `config.yaml` when left blank. Set **Acceleration provider** to `auto` for automatic inference provider selection and **FFmpeg hardware acceleration** to `auto` to enable AI Port hardware video decode, or set those options in the acceleration section of `config.yaml`.
 
 ### macOS / Apple Silicon (Homebrew)
@@ -519,7 +521,7 @@ If OpenVINO or VA-API fails to initialize, Keystone logs a warning and falls bac
 
 ### NVIDIA CUDA with Docker Compose
 
-The CUDA build can run the AI Port YOLOX detector, CLIP image and text encoders, face detector and recognizer, plate detector and OCR, and GFPGAN face enhancer on an NVIDIA GPU. It was tested on a DGX Spark (Linux ARM64) with the default FP32 CLIP models. The host needs a CUDA 13.0-compatible NVIDIA driver, Docker Compose 2.30 or newer, and the [NVIDIA Container Toolkit configured for Docker](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html#configuring-docker).
+The CUDA build can run the AI Port YOLOX detector, CLIP image and text encoders, face detector and recognizer, plate detector and OCR, and GFPGAN face enhancer on an NVIDIA GPU. It was tested on a DGX Spark (Linux ARM64) and on an RTX 3070 (Linux x86-64) with the default FP32 CLIP models. The host needs a CUDA 13.0-compatible NVIDIA driver, Docker Compose 2.30 or newer, and the [NVIDIA Container Toolkit configured for Docker](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html#configuring-docker).
 
 From a Keystone repository checkout, prepare your configuration and start the stack:
 
@@ -528,7 +530,7 @@ python3 scripts/setup-compose.py
 docker compose -f docker-compose.yml -f docker-compose.cuda.yml up -d --build
 ```
 
-The override builds a local image, exposes the GPU and sets `KEYSTONE_ACCEL_PROVIDER=cuda`. Native installations with a compatible ONNX Runtime GPU wheel and libraries can select `acceleration.provider: cuda` in `config.yaml`. Keystone retries on CPU if CUDA initialization or inference fails, including non-finite outputs. The dashboard shows the active provider for each loaded model. The text encoder can show **Unloaded** until its first search.
+The override builds a local image, exposes the GPU and sets `KEYSTONE_ACCEL_PROVIDER=cuda`. On amd64, `ghcr.io/seearms/keystone:latest-cuda` and `keystone-aio:latest-cuda` are prebuilt; run them with `--gpus all` and `KEYSTONE_ACCEL_PROVIDER=cuda`. Native installations with a compatible ONNX Runtime GPU wheel and libraries can select `acceleration.provider: cuda` in `config.yaml`. Keystone retries on CPU if CUDA initialization or inference fails, including non-finite outputs. The dashboard shows the active provider for each loaded model. The text encoder can show **Unloaded** until its first search.
 
 ### AMD GPUs (MIGraphX)
 
