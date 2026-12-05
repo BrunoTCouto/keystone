@@ -68,6 +68,7 @@ def test_gpu_workflow_builds_only_amd64_and_pushes_only_outside_prs(variant):
     assert build["tags"] == "${{ steps.meta.outputs.tags }}"
     assert build["push"] == "${{ github.event_name != 'pull_request' }}"
     assert build["cache-from"] == f"type=gha,scope=${{{{ env.IMAGE }}}}-amd64-{variant}"
+    assert f"scope={{0}}-amd64-{variant}" in build["cache-to"]
 
 
 @pytest.mark.parametrize("dockerfile", ["Dockerfile", "docker/Dockerfile.aio"])

@@ -19,7 +19,7 @@ Find Anything uses the bundled PostgreSQL database by default. To use an existin
 &#xD;
 For Intel GPU acceleration, switch Repository to ghcr.io/seearms/keystone-aio:latest-intel (or :edge-intel before the next versioned release is tagged) and add a Device with /dev/dri as the host and container path. Keystone automatically adds the render and card device groups when it starts. For AI Port hardware video decode, set FFmpeg hardware acceleration to auto or set acceleration.ffmpeg_hwaccel to auto in config.yaml.&#xD;
 &#xD;
-For NVIDIA GPU acceleration, install the Nvidia-Driver plugin, switch Repository to ghcr.io/seearms/keystone-aio:latest-cuda (or :edge-cuda before the next versioned release is tagged), add --runtime=nvidia to Extra Parameters and set Acceleration provider to cuda. Keystone falls back to the CPU for a model that CUDA cannot run.&#xD;
+For NVIDIA GPU acceleration, install the Nvidia-Driver plugin, switch Repository to ghcr.io/seearms/keystone-aio:latest-cuda (or :edge-cuda before the next versioned release is tagged), add --runtime=nvidia to Extra Parameters and set Acceleration provider (under Show more settings) to cuda. Keystone falls back to the CPU for a model that CUDA cannot run.&#xD;
 &#xD;
 AMD GPUs support out-of-the-box VA-API video decode for AI Port on the standard image. Add a Device with /dev/dri as the host and container path and keep FFmpeg hardware acceleration set to auto (the default). On multi-GPU hosts where the AMD GPU is not /dev/dri/renderD128, set acceleration.ffmpeg_device in config.yaml (or KEYSTONE_ACCEL_FFMPEG_DEVICE) to the AMD render node.</Overview>
   <Category>HomeAutomation: Security: Tools:Utilities</Category>
