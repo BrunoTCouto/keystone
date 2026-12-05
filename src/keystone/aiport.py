@@ -270,6 +270,8 @@ def build_analyzer_ffmpeg_args(
     videotoolbox_format: str = "nv12",
     snapshot_max_width: int = 0,
     snapshot_fd: int | None = None,
+    stream_width: int = 1920,
+    stream_height: int = 1080,
 ) -> list[str]:
     """Build the AI Port analyzer ffmpeg command (with optional hardware decode).
 
@@ -277,8 +279,9 @@ def build_analyzer_ffmpeg_args(
     that pipe (see ``analyzer_video_filter``); detector JPEGs stay on stdout as the last output.
     """
     # FFmpeg otherwise starts a thread per core for the decoder, the filter graph and each MJPEG
-    # encoder: on a 16-thread host that was 86 threads and ~390 MB RSS per camera, against 10
-    # threads and ~110 MB with these caps, for the same CPU at a few frames per second.
+    # encoder, which costs hundreds of MB per camera on many-core hosts. The decoder still sees
+    # every frame of the main stream, so streams above 1080p keep more threads to stay real time.
+    decode_threads = 2 if stream_width * stream_height <= 1920 * 1080 else 4
     args = [
         ffmpeg_path,
         "-nostdin",
@@ -288,7 +291,7 @@ def build_analyzer_ffmpeg_args(
         "-rtsp_transport",
         "tcp",
         "-threads",
-        "2",
+        str(decode_threads),
         "-filter_threads",
         "1",
         "-filter_complex_threads",
@@ -3033,6 +3036,8 @@ class AiPortService:
                     videotoolbox_format=videotoolbox_format,
                     snapshot_max_width=snapshot_width,
                     snapshot_fd=snapshot_frames.write_fd if snapshot_frames else None,
+                    stream_width=cam.width,
+                    stream_height=cam.height,
                 )
                 if use_camera_clock:
                     camera_clock = CameraClock()
