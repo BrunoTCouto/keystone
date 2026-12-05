@@ -276,6 +276,9 @@ def build_analyzer_ffmpeg_args(
     With ``snapshot_fd``, ffmpeg also writes ``snapshot_max_width`` JPEGs of the same frames to
     that pipe (see ``analyzer_video_filter``); detector JPEGs stay on stdout as the last output.
     """
+    # FFmpeg otherwise starts a thread per core for the decoder, the filter graph and each MJPEG
+    # encoder: on a 16-thread host that was 86 threads and ~390 MB RSS per camera, against 10
+    # threads and ~110 MB with these caps, for the same CPU at a few frames per second.
     args = [
         ffmpeg_path,
         "-nostdin",
@@ -284,6 +287,12 @@ def build_analyzer_ffmpeg_args(
         "error",
         "-rtsp_transport",
         "tcp",
+        "-threads",
+        "2",
+        "-filter_threads",
+        "1",
+        "-filter_complex_threads",
+        "1",
     ]
     filter_hwaccel: str | None = None
     if hwaccel_backend == "videotoolbox":
@@ -315,7 +324,7 @@ def build_analyzer_ffmpeg_args(
         videotoolbox_format=videotoolbox_format,
         snapshot_max_width=snapshot_max_width if snapshot_fd is not None else 0,
     )
-    jpeg_pipe = ["-f", "image2pipe", "-vcodec", "mjpeg"]
+    jpeg_pipe = ["-threads", "1", "-f", "image2pipe", "-vcodec", "mjpeg"]
     args.extend(["-i", stream_url])
     if snapshot_fd is None:
         args.extend(["-an", "-vf", video_filter, "-q:v", "4", *jpeg_pipe, "pipe:1"])

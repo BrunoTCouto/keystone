@@ -1142,6 +1142,28 @@ def test_build_analyzer_ffmpeg_args_with_and_without_vaapi():
     )
 
 
+def test_analyzer_ffmpeg_caps_decoder_filter_and_encoder_threads():
+    args = build_analyzer_ffmpeg_args(
+        ffmpeg_path="/usr/bin/ffmpeg",
+        stream_url="rtsp://127.0.0.1/stream",
+        detect_fps=1.0,
+        analyze_max_width=960,
+        snapshot_max_width=1920,
+        snapshot_fd=7,
+    )
+    i_idx = args.index("-i")
+    before_input = args[:i_idx]
+    assert before_input[before_input.index("-threads") + 1] == "2"
+    assert before_input[before_input.index("-filter_threads") + 1] == "1"
+    assert before_input[before_input.index("-filter_complex_threads") + 1] == "1"
+    # Each MJPEG output gets its own encoder thread cap right before its format.
+    outputs = args[i_idx:]
+    starts = [i for i, a in enumerate(outputs) if a == "-f"]
+    assert len(starts) == 2
+    for start in starts:
+        assert outputs[start - 2 : start] == ["-threads", "1"]
+
+
 class _FakeDetector:
     active_provider = "CPUExecutionProvider"
 
