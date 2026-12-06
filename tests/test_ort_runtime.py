@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
 import logging
 import sys
 import threading
 import time
 import types
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from pathlib import Path
@@ -2032,19 +2034,21 @@ def test_accelerated_provider_fallback(monkeypatch, mode, ep, failure):
     # tries the GPU again (and falls back again here, since every GPU run fails).
     calls = len(env.calls)
     monkeypatch.setattr(ort_runtime, "_monotonic", lambda: 1e9)
+    monkeypatch.setattr(ort_runtime, "_start_background", lambda target, name: target())
     assert session.run(None, {})[0].item() == 42.0
     retried = mode != "coreml" and failure in {"run", "nan"}
-    assert len(env.calls) == calls + (2 if retried else 0)
+    assert len(env.calls) == calls + (1 if retried else 0)
     assert session.provider == CPU_EP and session.fell_back
 
 
 def _flaky_gpu_session(monkeypatch, mode="cuda"):
     """A CUDA or MIGraphX session whose GPU runs fail while ``state.full`` is set.
 
-    GPU runs return 1.0 and CPU runs 2.0. ``state.now`` drives the retry clock.
+    GPU runs return 1.0 and CPU runs 2.0. ``state.now`` drives the retry clock, and
+    ``_settle(state)`` waits for the background GPU retries.
     """
     ep = {"cuda": CUDA_EP, "migraphx": MIGRAPHX_EP}[mode]
-    state = types.SimpleNamespace(full=False, now=1000.0, block=None)
+    state = types.SimpleNamespace(full=False, now=1000.0, block=None, run_gate=None, threads=[])
 
     def factory(_path):
         accelerated = ep in env.calls[-1]["providers"]
@@ -2054,15 +2058,25 @@ def _flaky_gpu_session(monkeypatch, mode="cuda"):
             assert release.wait(5)
 
         def run(_outputs, _feeds):
+            if accelerated and state.run_gate is not None:
+                entered, release = state.run_gate
+                entered.set()
+                assert release.wait(5)
             if accelerated and state.full:
                 raise RuntimeError("Failed to allocate memory for requested buffer")
             return [np.array([1.0 if accelerated else 2.0], dtype=np.float32)]
 
         return types.SimpleNamespace(run=run)
 
+    def start(target, name):
+        thread = threading.Thread(target=target, name=name, daemon=True)
+        state.threads.append(thread)
+        thread.start()
+
     env = _install_fake_ort(monkeypatch, available_providers=[ep, CPU_EP], session_factory=factory)
     monkeypatch.setattr(ort_runtime, "_REGISTRY", {})
     monkeypatch.setattr(ort_runtime, "_monotonic", lambda: state.now)
+    monkeypatch.setattr(ort_runtime, "_start_background", start)
     session, provider = create_onnx_session(
         "fixture.onnx",
         acceleration=AccelerationConfig(provider=mode),
@@ -2074,8 +2088,18 @@ def _flaky_gpu_session(monkeypatch, mode="cuda"):
     return session, env, state, ep
 
 
+def _settle(state):
+    for thread in state.threads:
+        thread.join(5)
+        assert not thread.is_alive()
+
+
 def _gpu_calls(env, ep):
     return sum(ep in call["providers"] for call in env.calls)
+
+
+def _cpu_calls(env):
+    return sum(call["providers"] == [CPU_EP] for call in env.calls)
 
 
 @pytest.mark.parametrize("mode", ["cuda", "migraphx"])
@@ -2088,10 +2112,13 @@ def test_gpu_session_returns_to_gpu_after_cooldown(monkeypatch, caplog, mode):
 
     state.now += 299
     assert session.run(None, {})[0].item() == 2.0
+    _settle(state)
     assert _gpu_calls(env, ep) == 1
 
     state.now += 1
     with caplog.at_level(logging.INFO, logger="keystone.ort_runtime"):
+        session.run(None, {})  # starts the retry in the background
+        _settle(state)
         assert session.run(None, {})[0].item() == 1.0
     assert f"test:{mode} is back on {ep}" in caplog.text
     assert _gpu_calls(env, ep) == 2
@@ -2102,11 +2129,12 @@ def test_gpu_session_returns_to_gpu_after_cooldown(monkeypatch, caplog, mode):
     assert report["provider"] == ep and not report["fellBack"]
     assert report["fallbackReason"] is None
 
-    # The recovered session falls back again on the next failure.
+    # The recovered session falls back again on the next failure, to the same CPU session.
     state.full = True
     assert session.run(None, {})[0].item() == 2.0
     assert session.provider == CPU_EP and session.fell_back
     assert ort_runtime.inference_health()[f"test:{mode}"]["fellBack"]
+    assert _cpu_calls(env) == 1
 
 
 @pytest.mark.parametrize("failure", ["init", "silent"])
@@ -2123,9 +2151,11 @@ def test_failed_gpu_retry_stays_on_cpu_and_backs_off(monkeypatch, failure):
     for delay in (300, 600, 1200, 2400, 3600, 3600):
         state.now += delay - 1
         assert session.run(None, {})[0].item() == 2.0
+        _settle(state)
         assert _gpu_calls(env, ep) == attempts
         state.now += 1
         assert session.run(None, {})[0].item() == 2.0
+        _settle(state)
         attempts += 1
         assert _gpu_calls(env, ep) == attempts
         assert session.provider == CPU_EP and session.fell_back
@@ -2140,8 +2170,12 @@ def test_gpu_retry_backoff_grows_on_repeated_fallback_and_resets_after_an_hour(m
         session.run(None, {})
         state.full = False
         state.now += after - 1
+        session.run(None, {})
+        _settle(state)
         assert session.run(None, {})[0].item() == 2.0
         state.now += 1
+        session.run(None, {})
+        _settle(state)
         assert session.run(None, {})[0].item() == 1.0
 
     fail_then_recover(300)
@@ -2158,12 +2192,15 @@ def test_gpu_retry_waits_while_watchdog_suspended(monkeypatch):
     monkeypatch.setattr(ort_runtime.GPU_WATCHDOG, "suspended", True)
     state.now += 10_000
     assert session.run(None, {})[0].item() == 2.0
+    _settle(state)
     assert _gpu_calls(env, ep) == 1
     monkeypatch.setattr(ort_runtime.GPU_WATCHDOG, "suspended", False)
+    session.run(None, {})
+    _settle(state)
     assert session.run(None, {})[0].item() == 1.0
 
 
-def test_gpu_retry_builds_one_session_while_other_runs_use_cpu(monkeypatch):
+def test_gpu_retry_builds_in_background_while_runs_use_cpu(monkeypatch):
     session, env, state, ep = _flaky_gpu_session(monkeypatch)
     state.full = True
     session.run(None, {})
@@ -2171,20 +2208,96 @@ def test_gpu_retry_builds_one_session_while_other_runs_use_cpu(monkeypatch):
     state.now += 300
     entered, release = threading.Event(), threading.Event()
     state.block = (entered, release)
-    results = []
-    retry = threading.Thread(target=lambda: results.append(session.run(None, {})[0].item()))
-    retry.start()
     try:
-        assert entered.wait(5)
-        state.block = None
+        # Neither run waits for the session being built, and only one build starts.
         assert session.run(None, {})[0].item() == 2.0
-        assert _gpu_calls(env, ep) == 2
+        assert entered.wait(5)
+        assert session.run(None, {})[0].item() == 2.0
+        assert _gpu_calls(env, ep) == 2 and len(state.threads) == 1
     finally:
         release.set()
-        retry.join(5)
-    assert results == [1.0]
+        _settle(state)
     assert session.provider == ep
     assert session.run(None, {})[0].item() == 1.0
+
+
+def test_gpu_retry_flag_clears_when_the_build_is_interrupted(monkeypatch):
+    session, env, state, ep = _flaky_gpu_session(monkeypatch)
+    state.full = True
+    session.run(None, {})
+    state.full = False
+    state.now += 300
+    calls = {"n": 0}
+
+    def interrupted():
+        calls["n"] += 1
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(session, "_gpu_factory", interrupted)
+    monkeypatch.setattr(ort_runtime, "_start_background", lambda target, name: target())
+    with pytest.raises(KeyboardInterrupt):
+        session.run(None, {})
+    state.now += 600
+    with pytest.raises(KeyboardInterrupt):
+        session.run(None, {})
+    assert calls["n"] == 2
+
+
+def test_fallback_releases_the_gpu_session(monkeypatch):
+    session, env, state, ep = _flaky_gpu_session(monkeypatch)
+    gpu = weakref.ref(session.wrapped)
+    state.full = True
+    assert session.run(None, {})[0].item() == 2.0
+    gc.collect()
+    assert gpu() is None
+
+
+def test_stale_gpu_failure_after_recovery_runs_on_cpu(monkeypatch):
+    session, env, state, ep = _flaky_gpu_session(monkeypatch)
+    entered, release = threading.Event(), threading.Event()
+    state.run_gate = (entered, release)
+    results = []
+    stale = threading.Thread(target=lambda: results.append(session.run(None, {})[0].item()))
+    stale.start()
+    try:
+        assert entered.wait(5)
+        state.run_gate = None
+        # Meanwhile the model falls back and recovers on a new GPU session.
+        state.full = True
+        assert session.run(None, {})[0].item() == 2.0
+        state.full = False
+        state.now += 300
+        session.run(None, {})
+        _settle(state)
+        assert session.run(None, {})[0].item() == 1.0
+        # The run still on the first GPU session now fails and must finish on CPU.
+        state.full = True
+    finally:
+        release.set()
+        stale.join(5)
+    assert results == [2.0]
+    assert session.provider == ep
+    assert _cpu_calls(env) == 1
+
+
+def test_clip_vision_keeps_batch_of_one_while_migraphx_is_on_cpu(monkeypatch, tmp_path):
+    session, env, state, ep = _flaky_gpu_session(monkeypatch, "migraphx")
+    state.full = True
+    session.run(None, {})
+    assert session.provider == CPU_EP
+    batches = []
+    cpu = session.wrapped
+    monkeypatch.setattr(
+        cpu, "run", lambda _outputs, feeds: batches.append(len(feeds["pixel_values"])) or [
+            np.ones((len(feeds["pixel_values"]), CLIP_DIM), dtype=np.float32)
+        ],
+    )
+    emb = ClipOnnxEmbedder(EmbeddingsConfig(model_dir=str(tmp_path)))
+    emb._vision_sess = session
+    # The session can return to MIGraphX between choosing the batch size and running it,
+    # and a new input shape there means a slow compile.
+    assert emb._run_vision(np.zeros((3, 3, 224, 224), dtype=np.float32)).shape == (3, CLIP_DIM)
+    assert batches == [1, 1, 1]
 
 
 def test_videotoolbox_probe_caches_ffmpeg_capabilities(monkeypatch):

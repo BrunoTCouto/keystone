@@ -300,6 +300,10 @@ def _monotonic() -> float:
     return time.monotonic()
 
 
+def _start_background(target: Callable[[], None], name: str) -> None:
+    threading.Thread(target=target, name=name, daemon=True).start()
+
+
 class GuardedSession:
     """An ``InferenceSession`` that records whether each ``run()`` succeeds.
 
@@ -325,6 +329,7 @@ class GuardedSession:
         self._gpu_provider = provider
         self._gpu_factory = accelerated_factory
         self._cpu_fallback = cpu_fallback
+        self._cpu_session: Any = None
         self._retry_at: float | None = None
         self._retry_delay = _GPU_RETRY_INITIAL_S
         self._retrying = False
@@ -408,7 +413,9 @@ class GuardedSession:
             session, cpu_fallback = self._backend
             if session is failed_session and cpu_fallback is not None:
                 LOG.warning("%s failed on %s: %s; switching to CPU", self.label, self.provider, reason)
-                session = cpu_fallback()
+                if self._cpu_session is None:
+                    self._cpu_session = cpu_fallback()
+                session = self._cpu_session
                 self._backend = (session, None)
                 self.provider = CPU_EP
                 self.fallback_reason = f"Inference failed: {reason}"[:_MAX_ERROR_CHARS]
@@ -422,12 +429,15 @@ class GuardedSession:
                     self._retry_at = now + self._retry_delay
                     LOG.info("%s retries %s in %d s", self.label, self._gpu_provider,
                              self._retry_delay)
+            elif self._cpu_session is not None:
+                # Another run already switched, and may since have returned to the GPU.
+                session = self._cpu_session
             return session
 
     def _maybe_return_to_gpu(self) -> None:
-        """Past the cooldown, rebuild the accelerated session and switch back to it.
+        """Past the cooldown, rebuild the accelerated session in the background.
 
-        One thread builds the session outside the lock; the others keep running on CPU.
+        Runs keep using CPU until the new session is ready.
         """
         with self._lock:
             if (
@@ -438,11 +448,21 @@ class GuardedSession:
             ):
                 return
             self._retrying = True
+        try:
+            _start_background(self._return_to_gpu, f"gpu-retry {self.label}")
+        except Exception as exc:
+            self._finish_gpu_retry(None, exc)
+
+    def _return_to_gpu(self) -> None:
         session = error = None
         try:
             session = self._gpu_factory()
         except Exception as exc:
             error = exc
+        finally:
+            self._finish_gpu_retry(session, error)
+
+    def _finish_gpu_retry(self, session: Any, error: BaseException | None) -> None:
         with self._lock:
             self._retrying = False
             now = _monotonic()
@@ -469,6 +489,11 @@ class GuardedSession:
                 self.fallback_reason = (
                     self.fallback_reason or "ONNX Runtime switched to CPU during inference."
                 )
+
+    @property
+    def gpu_retry_provider(self) -> str | None:
+        """The provider this session returns to after an inference fallback, if any."""
+        return self._gpu_provider if self._gpu_factory is not None else None
 
     @property
     def fell_back(self) -> bool:
