@@ -947,11 +947,14 @@ def create_onnx_session(
     allow_migraphx: bool = False,
     openvino_require_finite: bool = False,
     label: str = "",
+    verify: Callable[[], None] | None = None,
 ) -> tuple[GuardedSession, str]:
     """Return a guarded ONNX session and its initial provider label.
 
     Models that require finite OpenVINO outputs can opt in to a lazy CPU retry.
     ORT still handles provider errors and its own provider switches.
+    ``verify`` runs before the model file is reopened to rebuild a CUDA or MIGraphX
+    session after a fallback; it raises to keep the session on CPU.
     """
     import onnxruntime as ort
 
@@ -1022,12 +1025,14 @@ def create_onnx_session(
                 if active == ep:
                     # A GPU shared with other processes can run out of memory for a
                     # while, so CUDA and MIGraphX try the GPU again after a fallback.
-                    rebuild = (
-                        (lambda: create(retry=True)[0]) if ep in {CUDA_EP, MIGRAPHX_EP} else None
-                    )
+                    def rebuild() -> Any:
+                        if verify is not None:
+                            verify()
+                        return create(retry=True)[0]
+
                     return GuardedSession(
                         session, label=tag, provider=active, cpu_fallback=create_cpu,
-                        accelerated_factory=rebuild,
+                        accelerated_factory=rebuild if ep in {CUDA_EP, MIGRAPHX_EP} else None,
                     ), active
                 fallback_reason = f"ONNX Runtime did not activate {ep}." if active == CPU_EP else None
                 LOG.warning("%s session for %s initialized on %s", ep, tag, active)

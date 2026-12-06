@@ -2041,7 +2041,7 @@ def test_accelerated_provider_fallback(monkeypatch, mode, ep, failure):
     assert session.provider == CPU_EP and session.fell_back
 
 
-def _flaky_gpu_session(monkeypatch, mode="cuda"):
+def _flaky_gpu_session(monkeypatch, mode="cuda", verify=None):
     """A CUDA or MIGraphX session whose GPU runs fail while ``state.full`` is set.
 
     GPU runs return 1.0 and CPU runs 2.0. ``state.now`` drives the retry clock, and
@@ -2083,6 +2083,7 @@ def _flaky_gpu_session(monkeypatch, mode="cuda"):
         allow_cuda=mode == "cuda",
         allow_migraphx=mode == "migraphx",
         label=f"test:{mode}",
+        verify=verify,
     )
     assert provider == ep
     return session, env, state, ep
@@ -2135,6 +2136,38 @@ def test_gpu_session_returns_to_gpu_after_cooldown(monkeypatch, caplog, mode):
     assert session.provider == CPU_EP and session.fell_back
     assert ort_runtime.inference_health()[f"test:{mode}"]["fellBack"]
     assert _cpu_calls(env) == 1
+
+
+def test_gpu_retry_reverifies_the_model_before_rebuilding(monkeypatch, caplog):
+    model = types.SimpleNamespace(trusted=True, checks=0)
+
+    def verify():
+        model.checks += 1
+        if not model.trusted:
+            raise RuntimeError("SHA-256 mismatch")
+
+    session, env, state, ep = _flaky_gpu_session(monkeypatch, verify=verify)
+    state.full = True
+    assert session.run(None, {})[0].item() == 2.0
+    state.full = False
+    assert model.checks == 0
+
+    # A file swapped after startup keeps the session on CPU instead of being loaded.
+    model.trusted = False
+    state.now += 300
+    with caplog.at_level(logging.WARNING, logger="keystone.ort_runtime"):
+        assert session.run(None, {})[0].item() == 2.0
+        _settle(state)
+    assert model.checks == 1 and _gpu_calls(env, ep) == 1
+    assert session.provider == CPU_EP and session.fell_back
+    assert "SHA-256 mismatch" in caplog.text
+
+    model.trusted = True
+    state.now += 600
+    session.run(None, {})
+    _settle(state)
+    assert session.run(None, {})[0].item() == 1.0
+    assert model.checks == 2 and session.provider == ep
 
 
 @pytest.mark.parametrize("failure", ["init", "silent"])
